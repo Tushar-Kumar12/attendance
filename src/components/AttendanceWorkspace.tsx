@@ -17,6 +17,9 @@ import {
   AlertCircle,
   ChevronDown,
   ChevronUp,
+  CheckCheck,
+  XCircle,
+  Zap,
 } from "lucide-react";
 import type {
   AttendanceSheetResponse,
@@ -83,11 +86,36 @@ export function AttendanceWorkspace({
   );
   const [deleting, setDeleting] = useState(false);
 
+  const [bulkUpdating, setBulkUpdating] = useState(false);
+  const [showQuickMark, setShowQuickMark] = useState(false);
+  const [quickMarkMode, setQuickMarkMode] = useState<AttendanceStatus>("absent");
+  const [quickQuery, setQuickQuery] = useState("");
+  const [quickSelectedIds, setQuickSelectedIds] = useState<string[]>([]);
+  const [quickDropdownOpen, setQuickDropdownOpen] = useState(false);
+  const [quickHighlightIdx, setQuickHighlightIdx] = useState(0);
+  const quickInputRef = useRef<HTMLInputElement | null>(null);
+
   const sortedStudents = useMemo(() => {
     return [...students].sort((a, b) =>
       a.name.localeCompare(b.name, "en", { sensitivity: "base" })
     );
   }, [students]);
+
+  const quickSelectedStudents = useMemo(() => {
+    const byId = new Map(students.map((s) => [s.studentId, s]));
+    return quickSelectedIds
+      .map((id) => byId.get(id))
+      .filter((s): s is AttendanceStudentRow => Boolean(s));
+  }, [students, quickSelectedIds]);
+
+  const quickSuggestions = useMemo(() => {
+    const selectedSet = new Set(quickSelectedIds);
+    const q = quickQuery.trim().toLowerCase();
+    return sortedStudents
+      .filter((s) => !selectedSet.has(s.studentId))
+      .filter((s) => !q || s.name.toLowerCase().includes(q))
+      .slice(0, 12);
+  }, [sortedStudents, quickSelectedIds, quickQuery]);
 
   const filteredStudents = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -313,6 +341,206 @@ export function AttendanceWorkspace({
     }
   }
 
+  async function applyBatchAttendance(
+    targetIds: string[],
+    targetStatus: AttendanceStatus,
+    successMessage: string
+  ): Promise<boolean> {
+    if (targetIds.length === 0 || bulkUpdating) return false;
+
+    const activeDate = selectedDate;
+    const activeClassId = classInfo.id;
+    const targetSet = new Set(targetIds);
+
+    // Snapshot previous statuses and bump per-student sequence numbers
+    const prevStatusMap = new Map<string, AttendanceStatus>();
+    const seqMap = new Map<string, number>();
+    for (const s of students) {
+      if (targetSet.has(s.studentId)) {
+        prevStatusMap.set(s.studentId, s.status);
+        const nextSeq = (studentSeqRef.current.get(s.studentId) ?? 0) + 1;
+        studentSeqRef.current.set(s.studentId, nextSeq);
+        seqMap.set(s.studentId, nextSeq);
+      }
+    }
+
+    // Optimistic UI update
+    setStudents((prev) =>
+      prev.map((item) =>
+        targetSet.has(item.studentId) ? { ...item, status: targetStatus } : item
+      )
+    );
+
+    setBulkUpdating(true);
+    pendingCountRef.current += 1;
+    setSaveState("saving");
+
+    try {
+      const res = await fetch("/api/attendance/bulk", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          classId: activeClassId,
+          date: activeDate,
+          records: targetIds.map((studentId) => ({
+            studentId,
+            status: targetStatus,
+          })),
+        }),
+      });
+      const data = await res.json();
+
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to save attendance.");
+      }
+
+      const savedList: Array<{
+        studentId: string;
+        id: string;
+        status: AttendanceStatus;
+      }> = Array.isArray(data.records) ? data.records : [];
+      const savedByStudent = new Map(savedList.map((r) => [r.studentId, r]));
+
+      setStudents((prev) =>
+        prev.map((item) => {
+          const expectedSeq = seqMap.get(item.studentId);
+          if (
+            expectedSeq === undefined ||
+            studentSeqRef.current.get(item.studentId) !== expectedSeq
+          ) {
+            return item;
+          }
+          const saved = savedByStudent.get(item.studentId);
+          if (!saved) return item;
+          return { ...item, attendanceId: saved.id, status: saved.status };
+        })
+      );
+
+      pendingCountRef.current = Math.max(0, pendingCountRef.current - 1);
+      if (pendingCountRef.current === 0) {
+        markSavedTransient();
+      }
+      showToast(successMessage, "success");
+      return true;
+    } catch (error) {
+      pendingCountRef.current = Math.max(0, pendingCountRef.current - 1);
+
+      setStudents((prev) =>
+        prev.map((item) => {
+          const expectedSeq = seqMap.get(item.studentId);
+          const prevStatus = prevStatusMap.get(item.studentId);
+          if (
+            expectedSeq !== undefined &&
+            prevStatus !== undefined &&
+            studentSeqRef.current.get(item.studentId) === expectedSeq
+          ) {
+            return { ...item, status: prevStatus };
+          }
+          return item;
+        })
+      );
+
+      setSaveState("error");
+      showToast(
+        error instanceof Error
+          ? error.message
+          : "Failed to save attendance. Reverted.",
+        "error"
+      );
+      return false;
+    } finally {
+      setBulkUpdating(false);
+    }
+  }
+
+  async function handleMarkAll(targetStatus: AttendanceStatus) {
+    if (students.length === 0) return;
+    const label = targetStatus === "present" ? "Present" : "Absent";
+    await applyBatchAttendance(
+      students.map((s) => s.studentId),
+      targetStatus,
+      `All ${students.length} students marked ${label}.`
+    );
+  }
+
+  function addQuickStudent(studentId: string) {
+    setQuickSelectedIds((prev) =>
+      prev.includes(studentId) ? prev : [...prev, studentId]
+    );
+    setQuickQuery("");
+    setQuickHighlightIdx(0);
+    setQuickDropdownOpen(true);
+    quickInputRef.current?.focus();
+  }
+
+  function removeQuickStudent(studentId: string) {
+    setQuickSelectedIds((prev) => prev.filter((id) => id !== studentId));
+    quickInputRef.current?.focus();
+  }
+
+  async function handleApplyQuickMark() {
+    if (quickSelectedIds.length === 0 || bulkUpdating) return;
+    const count = quickSelectedIds.length;
+    const label = quickMarkMode === "present" ? "Present" : "Absent";
+    const ok = await applyBatchAttendance(
+      quickSelectedIds,
+      quickMarkMode,
+      `${count} student${count > 1 ? "s" : ""} marked ${label}.`
+    );
+    if (ok) {
+      setQuickSelectedIds([]);
+      setQuickQuery("");
+      setQuickDropdownOpen(false);
+    }
+  }
+
+  function handleQuickKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setQuickDropdownOpen(true);
+      setQuickHighlightIdx((prev) =>
+        quickSuggestions.length === 0
+          ? 0
+          : (prev + 1) % quickSuggestions.length
+      );
+      return;
+    }
+
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setQuickDropdownOpen(true);
+      setQuickHighlightIdx((prev) =>
+        quickSuggestions.length === 0
+          ? 0
+          : (prev - 1 + quickSuggestions.length) % quickSuggestions.length
+      );
+      return;
+    }
+
+    if (e.key === "Backspace" && !quickQuery && quickSelectedIds.length > 0) {
+      setQuickSelectedIds((prev) => prev.slice(0, -1));
+      return;
+    }
+
+    if (e.key === "Escape") {
+      setQuickDropdownOpen(false);
+      return;
+    }
+
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (quickQuery.trim() && quickSuggestions.length > 0) {
+        const picked =
+          quickSuggestions[quickHighlightIdx] ?? quickSuggestions[0];
+        if (picked) {
+          addQuickStudent(picked.studentId);
+        }
+      } else if (quickSelectedIds.length > 0) {
+        void handleApplyQuickMark();
+      }
+    }
+  }
+
   async function handleCopyAbsent() {
     const absentNames = sortedStudents
       .filter((s) => s.status === "absent")
@@ -533,8 +761,8 @@ export function AttendanceWorkspace({
   return (
     <div className="space-y-5">
       {/* Top Controls: Class Switcher + Class Edit/Delete + Date Picker + Today Button */}
-      <div className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs sm:flex-row sm:items-end sm:justify-between">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+      <div className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs lg:flex-row lg:items-end lg:justify-between">
+        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
           <div className="min-w-[200px]">
             <label
               htmlFor="class-switcher"
@@ -645,7 +873,7 @@ export function AttendanceWorkspace({
         </div>
 
         {/* Selected date & Save Status Indicator */}
-        <div className="flex items-center justify-between gap-3 sm:flex-col sm:items-end sm:gap-1">
+        <div className="flex items-center justify-between gap-3 lg:flex-col lg:items-end lg:gap-1">
           <p className="text-xs font-medium text-slate-600">
             {formatDisplayDate(selectedDate)}
             {isToday ? " (Today)" : ""}
@@ -714,6 +942,215 @@ export function AttendanceWorkspace({
           Copy Present
         </button>
       </div>
+
+      {/* Bulk Quick Actions: All Present / All Absent / Quick Mark by Name */}
+      {students.length > 0 && (
+        <section className="rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs sm:p-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={bulkUpdating || stats.present === stats.total}
+              onClick={() => handleMarkAll("present")}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-700 transition-colors hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <CheckCheck className="h-3.5 w-3.5" />
+              All Present
+            </button>
+            <button
+              type="button"
+              disabled={bulkUpdating || stats.absent === stats.total}
+              onClick={() => handleMarkAll("absent")}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-semibold text-rose-700 transition-colors hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <XCircle className="h-3.5 w-3.5" />
+              All Absent
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowQuickMark((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    window.setTimeout(() => quickInputRef.current?.focus(), 0);
+                  }
+                  return next;
+                });
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-colors ${
+                showQuickMark
+                  ? "border-slate-900 bg-slate-900 text-white"
+                  : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+              }`}
+            >
+              <Zap className="h-3.5 w-3.5" />
+              Quick Mark (By Name)
+            </button>
+          </div>
+
+          {showQuickMark && (
+            <div className="mt-3.5 space-y-3 border-t border-slate-100 pt-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex rounded-xl bg-slate-100 p-1">
+                  <button
+                    type="button"
+                    onClick={() => setQuickMarkMode("absent")}
+                    className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      quickMarkMode === "absent"
+                        ? "bg-rose-600 text-white shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    Mark Absent
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setQuickMarkMode("present")}
+                    className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      quickMarkMode === "present"
+                        ? "bg-emerald-600 text-white shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    Mark Present
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Click suggestion to add. Press Enter on empty input to apply.
+                </p>
+              </div>
+
+              <div className="relative">
+                <div className="flex min-h-[44px] flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 focus-within:border-emerald-500 focus-within:bg-white">
+                  {quickSelectedStudents.map((s) => (
+                    <span
+                      key={s.studentId}
+                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold ${
+                        quickMarkMode === "absent"
+                          ? "bg-rose-100 text-rose-800"
+                          : "bg-emerald-100 text-emerald-800"
+                      }`}
+                    >
+                      {s.name}
+                      <button
+                        type="button"
+                        onClick={() => removeQuickStudent(s.studentId)}
+                        className="rounded hover:bg-black/10"
+                        aria-label={`Remove ${s.name}`}
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </span>
+                  ))}
+                  <input
+                    ref={quickInputRef}
+                    type="text"
+                    value={quickQuery}
+                    onChange={(e) => {
+                      setQuickQuery(e.target.value);
+                      setQuickHighlightIdx(0);
+                      setQuickDropdownOpen(true);
+                    }}
+                    onFocus={() => setQuickDropdownOpen(true)}
+                    onBlur={() => {
+                      window.setTimeout(() => setQuickDropdownOpen(false), 150);
+                    }}
+                    onKeyDown={handleQuickKeyDown}
+                    placeholder={
+                      quickSelectedStudents.length === 0
+                        ? "Type student name to search..."
+                        : "Add more names..."
+                    }
+                    className="min-w-[160px] flex-1 bg-transparent px-1 py-1 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                  />
+                </div>
+
+                {quickDropdownOpen && quickSuggestions.length > 0 && (
+                  <ul
+                    role="listbox"
+                    className="absolute z-20 mt-1 max-h-56 w-full overflow-y-auto rounded-xl border border-slate-200 bg-white p-1 shadow-lg"
+                  >
+                    {quickSuggestions.map((s, idx) => (
+                      <li key={s.studentId}>
+                        <button
+                          type="button"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            addQuickStudent(s.studentId);
+                          }}
+                          className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm transition-colors ${
+                            idx === quickHighlightIdx
+                              ? "bg-slate-100 font-semibold text-slate-900"
+                              : "text-slate-700 hover:bg-slate-50"
+                          }`}
+                        >
+                          <span className="truncate">{s.name}</span>
+                          <span
+                            className={`ml-2 shrink-0 text-[11px] font-semibold ${
+                              s.status === "present"
+                                ? "text-emerald-600"
+                                : "text-rose-600"
+                            }`}
+                          >
+                            {s.status === "present" ? "Present" : "Absent"}
+                          </span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                {quickDropdownOpen &&
+                  quickQuery.trim() &&
+                  quickSuggestions.length === 0 && (
+                    <div className="absolute z-20 mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs text-slate-500 shadow-lg">
+                      No matching student found for &ldquo;{quickQuery}&rdquo;.
+                    </div>
+                  )}
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-500">
+                  {quickSelectedStudents.length} selected
+                </span>
+                <div className="flex items-center gap-2">
+                  {quickSelectedStudents.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuickSelectedIds([]);
+                        setQuickQuery("");
+                      }}
+                      className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                    >
+                      Clear
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={
+                      quickSelectedStudents.length === 0 || bulkUpdating
+                    }
+                    onClick={handleApplyQuickMark}
+                    className={`rounded-xl px-4 py-2 text-xs font-semibold text-white shadow-xs transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                      quickMarkMode === "absent"
+                        ? "bg-rose-600 hover:bg-rose-700"
+                        : "bg-emerald-600 hover:bg-emerald-700"
+                    }`}
+                  >
+                    {bulkUpdating
+                      ? "Saving..."
+                      : `Mark ${
+                          quickSelectedStudents.length > 0
+                            ? `${quickSelectedStudents.length} `
+                            : ""
+                        }${quickMarkMode === "absent" ? "Absent" : "Present"}`}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Add Students Panel (Individual + Bulk) */}
       <section className="rounded-2xl border border-slate-200 bg-white shadow-xs">
