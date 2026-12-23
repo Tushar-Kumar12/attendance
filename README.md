@@ -1,36 +1,62 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# School Attendance Manager
 
-## Getting Started
+Lightweight, fast Next.js App Router application for managing classes, student rosters, date-wise attendance (IST / `Asia/Kolkata`), and one-click WhatsApp-ready Present/Absent lists.
 
-First, run the development server:
+## Tech Stack
+
+- **Framework:** Next.js (App Router) + TypeScript
+- **UI:** React + Tailwind CSS + Lucide Icons
+- **Backend:** Next.js Route Handlers
+- **Database:** MongoDB + Mongoose
+- **Timezone:** `Asia/Kolkata` (IST)
+
+## Environment Setup
+
+1. Copy `.env.example` to `.env.local`:
+   ```bash
+   cp .env.example .env.local
+   ```
+2. Set your MongoDB connection string in `.env.local`:
+   ```env
+   MONGODB_URI=mongodb+srv://<user>:<password>@<cluster>/<dbname>?retryWrites=true&w=majority
+   NEXT_PUBLIC_APP_NAME=School Attendance Manager
+   ```
+
+## Installation & Commands
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+npm install
+npm run dev      # Start development server at http://localhost:3000
+npm run build    # Production build
+npm start        # Run production server
+npm run lint     # Run ESLint
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## API Endpoints
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+### Classes
+- `GET /api/classes` — List classes with today's stats (`?q=` search, `?date=YYYY-MM-DD`)
+- `POST /api/classes` — Create a class (duplicates prevented)
+- `PUT /api/classes/[id]` — Rename a class
+- `DELETE /api/classes/[id]` — Delete a class along with its students and attendance records
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+### Students
+- `GET /api/students?classId=CLASS_ID` — List students sorted alphabetically
+- `POST /api/students` — Add an individual student (`name`) or comma-separated batch (`bulkNames`)
+- `PUT /api/students/[id]` — Rename a student
+- `DELETE /api/students/[id]` — Delete a student and their attendance records
 
-## Learn More
+### Attendance
+- `GET /api/attendance/[classId]?date=YYYY-MM-DD` — Load date-wise attendance sheet
+- `POST /api/attendance/bulk` — Upsert one or more attendance statuses for a class/date
+- `PUT /api/attendance/[id]` — Update a single attendance record by ID
 
-To learn more about Next.js, take a look at the following resources:
+## WhatsApp Message Format
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+```text
+*Class 7A – Absent Students*
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+1. Nihal
+2. Mayank
+3. Aarav
+```
